@@ -2,16 +2,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
 const compiled = await build({
-  entryPoints: ["shared/family-book.ts"],
+  stdin: {
+    contents:
+      'export * from "./shared/family-book.ts"; export * from "./shared/budget-suggestions.ts";',
+    resolveDir: process.cwd(),
+  },
   bundle: true,
   format: "esm",
   platform: "node",
   write: false,
 });
-const { familyBook, usageTotal } = await import(
-  "data:text/javascript;base64," +
-    Buffer.from(compiled.outputFiles[0].text).toString("base64")
-);
+const { familyBook, usageTotal, budgetSuggestions, positionsWithPhotos } =
+  await import(
+    "data:text/javascript;base64," +
+      Buffer.from(compiled.outputFiles[0].text).toString("base64")
+  );
 const item = (id, kind, amount, owner_id = "partner-a", extra = {}) => ({
   id,
   label: id,
@@ -100,4 +105,69 @@ test("unsafe totals fail explicitly", () => {
   s.items[0].amount = Number.MAX_SAFE_INTEGER;
   s.items.push(item("income2", "income", 1));
   assert.throws(() => familyBook(s), /INTEGER_RANGE/);
+});
+
+test("zakat uses same-owner TPP, including the old label, without writing any amounts", () => {
+  const s = base();
+  s.items.push(
+    item("allowance", "income", 7_999_999, "partner-a", { label: "Tunjangan" }),
+    item("partner-tpp", "income", 3_000_000, "partner-b", { label: "TPP" }),
+    item("zakat", "allocation", 190_000, "partner-a", { label: "Pot. Zakat" }),
+  );
+  const before = structuredClone(s);
+  assert.equal(budgetSuggestions(s)[0].value, 200_000);
+  assert.deepEqual(s, before);
+  s.items.push(item("tpp", "income", 4_000_000, "partner-a", { label: "TPP" }));
+  assert.equal(budgetSuggestions(s)[0].value, 100_000);
+  s.items.at(-1).amount = null;
+  assert.deepEqual(budgetSuggestions(s), []);
+});
+
+test("remaining applies to whichever allocation is the sole blank, using saved income only", () => {
+  const s = base();
+  s.items[2].amount = 0;
+  const last = item("latest", "allocation", null);
+  s.items.push(last);
+  assert.deepEqual(budgetSuggestions(s), [
+    { kind: "remaining", item: last, value: 6_000_000 },
+  ]);
+  s.items[2].amount = null;
+  assert.deepEqual(budgetSuggestions(s), []);
+  s.items[2].amount = 0;
+  s.items[0].amount = null;
+  assert.deepEqual(budgetSuggestions(s), []);
+  s.items[0].amount = 8_000_000;
+  s.items[2].recording_mode = "legacy";
+  assert.deepEqual(budgetSuggestions(s), []);
+});
+
+test("a ready shared photo covers its active positions, but a pending or unselected link does not", () => {
+  const s = base();
+  s.groups = [
+    { id: "current", purpose: "evidence", status: "posted" },
+    { id: "old", purpose: "legacy", status: "posted" },
+    { id: "pending", purpose: "evidence", status: "posted" },
+  ];
+  s.groupItems = [
+    { group_id: "current", item_id: "food", posted: 0 },
+    { group_id: "current", item_id: "saving", posted: 0 },
+    { group_id: "current", item_id: "retired", retired_at: 1 },
+    { group_id: "old", item_id: "not-selected", posted: 0 },
+    { group_id: "old", item_id: "selected", posted: 1 },
+    { group_id: "pending", item_id: "pending" },
+  ];
+  s.attachments = [
+    ...s.groups.map((g) => ({
+      group_id: g.id,
+      status: g.id === "pending" ? "pending" : "ready",
+    })),
+    { income_item_id: "income", status: "ready" },
+    { allocation_item_id: "failed", status: "failed" },
+  ];
+  assert.deepEqual([...positionsWithPhotos(s)].sort(), [
+    "food",
+    "income",
+    "saving",
+    "selected",
+  ]);
 });

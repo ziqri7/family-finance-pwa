@@ -18,6 +18,11 @@ import { api, upload } from "../lib/api";
 import type { FinanceStore } from "../lib/use-finance";
 import { familyBook, needsReview, usageTotal } from "../../shared/family-book";
 import {
+  budgetSuggestions,
+  positionsWithPhotos,
+  type BudgetSuggestion,
+} from "../../shared/budget-suggestions";
+import {
   ownerName,
   rupiah,
   ratio,
@@ -50,6 +55,108 @@ function ErrorText({ value }: { value: string }) {
       {value}
     </p>
   ) : null;
+}
+function ConfirmBudgetSuggestion({
+  suggestion,
+  store,
+  active,
+  onClose,
+}: {
+  suggestion: BudgetSuggestion;
+  store: FinanceStore;
+  active: boolean;
+  onClose: () => void;
+}) {
+  const [value, setValue] = useState(String(suggestion.value));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [stale, setStale] = useState(false);
+  const { item } = suggestion;
+
+  async function save() {
+    if (busy || stale || !/^\d+$/.test(value) || Number(value) > MAX_AMOUNT)
+      return;
+    setBusy(true);
+    setError("");
+    try {
+      const snapshot = await api<Snapshot>(`/periods/${item.period_id}`);
+      const latest = budgetSuggestions(snapshot).find(
+        (candidate) =>
+          candidate.item.id === item.id && candidate.kind === suggestion.kind,
+      );
+      if (
+        !latest ||
+        latest.item.amount_version !== item.amount_version ||
+        latest.value !== suggestion.value ||
+        (suggestion.kind === "zakat" &&
+          latest.kind === "zakat" &&
+          (latest.base !== suggestion.base ||
+            latest.source.id !== suggestion.source.id))
+      ) {
+        setStale(true);
+        setError("Data berubah. Tutup dialog, lalu buka saran terbaru.");
+        await store.refresh(true);
+        return;
+      }
+      await store.mutate(`/items/${item.id}`, "PATCH", {
+        field: "amount",
+        value: Number(value),
+        expectedVersion: item.amount_version,
+      });
+      onClose();
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={active}
+      title={item.label}
+      description={
+        suggestion.kind === "zakat"
+          ? `2,5% × ${money(suggestion.base)} dari pos ${suggestion.source.label}.`
+          : `Sisa pemasukan yang bisa dibagi ${money(suggestion.value)}.`
+      }
+      busy={busy}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void save();
+        }}
+      >
+        <label htmlFor="budget-suggestion-amount">Nominal (Rp)</label>
+        <MoneyInput
+          id="budget-suggestion-amount"
+          value={value}
+          onValueChange={setValue}
+          max={MAX_AMOUNT}
+          required
+          disabled={busy || stale}
+        />
+        <ErrorText value={error} />
+        <div className="dialog-actions">
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Batal
+          </Button>
+          <Button type="submit" disabled={busy || stale || !store.online}>
+            {busy ? "Menyimpan…" : "OK"}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
 }
 function AmountField({
   item,
@@ -142,6 +249,7 @@ export function FamilyBook({
     [summary, setSummary] = useState(false),
     [summaryMode, setSummaryMode] = useState<"month" | "year">("month"),
     [receipt, setReceipt] = useState<Attachment | null>(null),
+    [suggestion, setSuggestion] = useState<BudgetSuggestion | null>(null),
     [filter, setFilter] = useState("all");
   const item = s.items.find((i) => i.id === selected),
     isDialog =
@@ -151,6 +259,7 @@ export function FamilyBook({
       review ||
       income ||
       summary ||
+      !!suggestion ||
       !!receipt;
   useEffect(() => {
     onDirty(isDialog);
@@ -158,6 +267,12 @@ export function FamilyBook({
   }, [isDialog, onDirty]);
   const live = s.items.filter((i) => !i.deleted_at),
     rows = live.filter((i) => i.kind !== "income");
+  const photos = positionsWithPhotos(s);
+  const missingPhoto = (i: Item) => (i.amount ?? 0) > 0 && !photos.has(i.id);
+  const availableSuggestions =
+    !store.hasDrafts && store.online && !store.busy
+      ? budgetSuggestions(s).filter((entry) => entry.item.owner_id === actor)
+      : [];
   async function openItem(i: Item) {
     if (await store.flush()) setSelected(i.id);
   }
@@ -210,6 +325,9 @@ export function FamilyBook({
               <div className="book-rows">
                 {rows.map((i) => {
                   const used = usageTotal(s, i.id);
+                  const suggested = availableSuggestions.find(
+                    (entry) => entry.item.id === i.id,
+                  );
                   return (
                     <article className="book-row" key={i.id}>
                       <button
@@ -240,6 +358,11 @@ export function FamilyBook({
                                   ? ""
                                   : "Dibuat " + ownerName[i.owner_id]}
                           </small>
+                          {missingPhoto(i) && (
+                            <small className="book-photo-note">
+                              Belum ada foto
+                            </small>
+                          )}
                         </span>
                       </button>
                       <AmountField item={i} store={store} actor={actor} />
@@ -253,6 +376,19 @@ export function FamilyBook({
                       <div className="book-row-error">
                         <FieldError item={i} field="amount" store={store} />
                       </div>
+                      {suggested && (
+                        <button
+                          type="button"
+                          className="book-suggestion"
+                          onClick={() => setSuggestion(suggested)}
+                        >
+                          {suggested.kind === "zakat"
+                            ? "Saran zakat "
+                            : "Pakai sisa "}
+                          {money(suggested.value)}
+                          <ChevronRight size={16} aria-hidden="true" />
+                        </button>
+                      )}
                     </article>
                   );
                 })}
@@ -404,6 +540,14 @@ export function FamilyBook({
           onBundle={(id) => setBundle(id)}
         />
       )}
+      {suggestion && (
+        <ConfirmBudgetSuggestion
+          suggestion={suggestion}
+          store={store}
+          active={active}
+          onClose={() => setSuggestion(null)}
+        />
+      )}
       {add && (
         <AddPosition
           key={add}
@@ -434,6 +578,9 @@ export function FamilyBook({
                   >
                     {i.label}
                     <small>{ownerName[i.owner_id]}</small>
+                    {missingPhoto(i) && (
+                      <small className="book-photo-note">Belum ada foto</small>
+                    )}
                   </button>
                   <AmountField item={i} store={store} actor={actor} />
                   <FieldError item={i} field="amount" store={store} />
